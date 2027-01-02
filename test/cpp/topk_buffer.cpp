@@ -266,3 +266,175 @@ TEST_F(TypedTopKBufferTest, Order_InnerProduct) {
         EXPECT_EQ(topk_ids[i], expected_ids[i]);
     }
 }
+
+// Fast k == 1 selection path (L2 and Inner Product, including overflow flushes)
+TEST_F(TypedTopKBufferTest, Top1FastPath_L2AndInnerProduct) {
+    TopkBuffer l2_buf(1, false, 4, 0);
+    std::vector<float> vals = {5.0f, 3.0f, 9.0f, 1.5f, 4.0f, 0.25f, 2.0f};
+    std::vector<int64_t> ids = {10, 20, 30, 40, 50, 60, 70};
+    for (size_t i = 0; i < vals.size(); ++i) {
+        l2_buf.add(vals[i], ids[i]);
+    }
+    auto d_l2 = l2_buf.get_topk();
+    auto i_l2 = l2_buf.get_topk_indices();
+    ASSERT_EQ(d_l2.size(), 1u);
+    ASSERT_EQ(i_l2.size(), 1u);
+    EXPECT_FLOAT_EQ(d_l2[0], 0.25f);
+    EXPECT_EQ(i_l2[0], 60);
+
+    TopkBuffer ip_buf(1, true, 4, 0);
+    for (size_t i = 0; i < vals.size(); ++i) {
+        ip_buf.add(vals[i], ids[i]);
+    }
+    auto d_ip = ip_buf.get_topk();
+    auto i_ip = ip_buf.get_topk_indices();
+    ASSERT_EQ(d_ip.size(), 1u);
+    ASSERT_EQ(i_ip.size(), 1u);
+    EXPECT_FLOAT_EQ(d_ip[0], 9.0f);
+    EXPECT_EQ(i_ip[0], 30);
+}
+
+// Verify sorted_ tracking stays valid across consecutive reads and resets on add/batch_add
+TEST_F(TypedTopKBufferTest, SortedStateInvalidationAndLargeKFallback) {
+    // When head_ < k, adding an out-of-order element after flush must invalidate sorted_
+    {
+        TopkBuffer small_buf(10, false, 100, 0);
+        small_buf.add(5.0f, 50);
+        small_buf.add(2.0f, 20);
+        auto d0 = small_buf.get_topk();
+        ASSERT_EQ(d0.size(), 2u);
+        EXPECT_FLOAT_EQ(d0[0], 2.0f);
+        EXPECT_FLOAT_EQ(d0[1], 5.0f);
+
+        small_buf.add(1.0f, 10);  // head_ = 3 <= k = 10
+        auto d1 = small_buf.get_topk();
+        auto i1 = small_buf.get_topk_indices();
+        ASSERT_EQ(d1.size(), 3u);
+        EXPECT_FLOAT_EQ(d1[0], 1.0f);
+        EXPECT_EQ(i1[0], 10);
+        EXPECT_FLOAT_EQ(d1[1], 2.0f);
+        EXPECT_FLOAT_EQ(d1[2], 5.0f);
+    }
+
+    // k = 10 exercises pdqpartial_sort_branchless and sorted_ fast path
+    TopkBuffer buf(10, false, 100, 0);
+    for (int i = 20; i >= 1; --i) {
+        buf.add(static_cast<float>(i), i * 10);
+    }
+    auto d1 = buf.get_topk();
+    auto i1 = buf.get_topk_indices();
+    ASSERT_EQ(d1.size(), 10u);
+    EXPECT_FLOAT_EQ(d1[0], 1.0f);
+    EXPECT_EQ(i1[0], 10);
+    EXPECT_FLOAT_EQ(d1[9], 10.0f);
+
+    // Adding a strictly better element after flush must invalidate sorted_
+    buf.add(0.5f, 999);
+    auto d2 = buf.get_topk();
+    auto i2 = buf.get_topk_indices();
+    ASSERT_EQ(d2.size(), 10u);
+    EXPECT_FLOAT_EQ(d2[0], 0.5f);
+    EXPECT_EQ(i2[0], 999);
+    EXPECT_FLOAT_EQ(d2[9], 9.0f);
+
+    // Adding via batch_add across capacity must invalidate sorted_ and copy cleanly
+    std::vector<float> extra_d = {0.25f, 50.0f, 0.125f};
+    std::vector<int64_t> extra_i = {1001, 1002, 1003};
+    buf.batch_add(extra_d.data(), extra_i.data(), static_cast<int>(extra_d.size()));
+    auto d3 = buf.get_topk();
+    auto i3 = buf.get_topk_indices();
+    EXPECT_FLOAT_EQ(d3[0], 0.125f);
+    EXPECT_EQ(i3[0], 1003);
+    EXPECT_FLOAT_EQ(d3[1], 0.25f);
+    EXPECT_EQ(i3[1], 1001);
+
+    // k = 300 exercises the heap fallback path (m > kStackScratch = 256)
+    TopkBuffer large_buf(300, false, 600, 0);
+    for (int i = 0; i < 450; ++i) {
+        large_buf.add(static_cast<float>(450 - i), static_cast<int64_t>(i));
+    }
+    auto dl = large_buf.get_topk();
+    auto il = large_buf.get_topk_indices();
+    ASSERT_EQ(dl.size(), 300u);
+    ASSERT_EQ(il.size(), 300u);
+    EXPECT_FLOAT_EQ(dl[0], 1.0f);
+    EXPECT_EQ(il[0], 449);
+    EXPECT_FLOAT_EQ(dl[299], 300.0f);
+    EXPECT_EQ(il[299], 150);
+}
+
+// Verify scan_list L2 squared-pivot pre-filtering preserves exact IEEE-754 boundary behavior
+TEST_F(TypedTopKBufferTest, ScanListL2PivotIEEE754Boundaries) {
+    const float q[1] = {0.0f};
+    const int64_t ids[3] = {101, 102, 103};
+
+    // 1) Non-positive and NaN pivots accept nothing
+    {
+        const float vecs[3] = {0.0f, 1.0f, 2.0f};
+        for (float bad_pivot : {0.0f, -1.0f, -std::numeric_limits<float>::infinity(),
+                                std::numeric_limits<float>::quiet_NaN()}) {
+            TopkBuffer buf(10, false, 100, 0);
+            scan_list_with_ids_l2(q, vecs, ids, 3, 1, buf, bad_pivot);
+            EXPECT_EQ(buf.get_topk().size(), 0u);
+            TopkBuffer buf_noids(10, false, 100, 0);
+            scan_list_no_ids_l2(q, vecs, 3, 1, buf_noids, bad_pivot);
+            EXPECT_EQ(buf_noids.get_topk().size(), 0u);
+        }
+    }
+
+    // 2) Huge finite pivot where float(pivot)*float(pivot) overflows to +inf,
+    //    while double(pivot)*double(pivot) stays exact and finite.
+    {
+        const float pivot = 1.0e20f;
+        const float vecs[3] = {0.0f, 5.0e19f, 1.0e19f};
+        TopkBuffer buf(10, false, 100, 0);
+        scan_list_with_ids_l2(q, vecs, ids, 3, 1, buf, pivot);
+        auto d = buf.get_topk();
+        auto r = buf.get_topk_indices();
+        ASSERT_EQ(d.size(), 2u);
+        EXPECT_EQ(r[0], 101);
+        EXPECT_EQ(r[1], 103);
+    }
+
+    // 3) Tiny pivot where float(pivot)*float(pivot) underflows to 0.0f,
+    //    while double(pivot)*double(pivot) stays exact and positive.
+    {
+        const float pivot = 1.0e-23f;  // float(pivot)*float(pivot) == 0.0f
+        const float vecs[2] = {0.0f, 1.0f};
+        const int64_t ids2[2] = {201, 202};
+        TopkBuffer buf2(10, false, 100, 0);
+        scan_list_with_ids_l2(q, vecs, ids2, 2, 1, buf2, pivot);
+        auto d2 = buf2.get_topk();
+        auto r2 = buf2.get_topk_indices();
+        ASSERT_EQ(d2.size(), 1u);
+        EXPECT_EQ(r2[0], 201);
+        EXPECT_FLOAT_EQ(d2[0], 0.0f);
+    }
+
+    // 4) Exact rounding boundary: pivot = 1 + 2^-23, v = (1, 2^-11) gives exact
+    //    d2 = 1 + 2^-22 < double(pivot)^2 = 1 + 2^-22 + 2^-46, yet sqrtf(d2) rounds up
+    //    to pivot, so the inner `dist < pivot` check must still reject it.
+    {
+        const float pivot = 1.0f + std::ldexp(1.0f, -23);
+        const float q2[2] = {0.0f, 0.0f};
+        const float v2[6] = {1.0f, std::ldexp(1.0f, -11), pivot, 0.0f, 0.5f, 0.5f};
+        const int64_t ids2[3] = {301, 302, 303};
+
+        TopkBuffer buf(10, false, 100, 0);
+        scan_list_with_ids_l2(q2, v2, ids2, 3, 2, buf, pivot);
+        auto got_ids = buf.get_topk_indices();
+        ASSERT_EQ(got_ids.size(), 1u);
+        EXPECT_EQ(got_ids[0], 303);
+    }
+
+    // 5) +inf pivot accepts all finite vectors (both with and without IDs)
+    {
+        const float vecs[3] = {1.0f, 2.0f, 3.0f};
+        TopkBuffer buf(10, false, 100, 0);
+        scan_list_with_ids_l2(q, vecs, ids, 3, 1, buf, std::numeric_limits<float>::infinity());
+        ASSERT_EQ(buf.get_topk().size(), 3u);
+        TopkBuffer buf_noids(10, false, 100, 0);
+        scan_list_no_ids_l2(q, vecs, 3, 1, buf_noids, std::numeric_limits<float>::infinity());
+        ASSERT_EQ(buf_noids.get_topk().size(), 3u);
+    }
+}
