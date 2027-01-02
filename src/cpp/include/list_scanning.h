@@ -66,6 +66,7 @@ public:
     bool is_desc_;
     int *ord_;
     bool owns_memory_ = true;
+    bool sorted_ = false;
     int node_;
     TypedTopKBuffer(int k, bool desc, int cap, int node)
             : capacity_(cap), head_(0), k_(k) {
@@ -172,20 +173,13 @@ public:
 
     void reset() {
         head_ = 0;
-        // for (int i = 0; i < k_; i++) {
-        //     if (is_desc_) {
-        //         vals_[i] = -std::numeric_limits<T>::infinity();
-        //         ids_[i] = -1;
-        //     } else {
-        //         vals_[i] = std::numeric_limits<T>::infinity();
-        //         ids_[i] = -1;
-        //     }
-        // }
+        sorted_ = false;
     }
 
     inline void add(T dist, I idx) {
         vals_[head_] = dist;
         ids_[head_] = idx;
+        sorted_ = false;
         if (__builtin_expect(++head_ == capacity_, 0)) flush();
     }
 
@@ -198,20 +192,56 @@ public:
                 available = capacity_ - head_;
             }
             int to_copy = std::min(num_values - pos, available);
-            for (int i = 0; i < to_copy; i++) {
-                vals_[head_] = distances[pos + i];
-                ids_[head_] = indices[pos + i];
-                head_++;
-            }
+            std::memcpy(vals_ + head_, distances + pos, sizeof(T) * static_cast<size_t>(to_copy));
+            std::memcpy(ids_ + head_, indices + pos, sizeof(I) * static_cast<size_t>(to_copy));
+            head_ += to_copy;
+            sorted_ = false;
             pos += to_copy;
         }
     }
 
     T flush() {
-
-
         int n = head_;
+        if (n == 0) {
+            sorted_ = true;
+            return is_desc_
+                   ? -std::numeric_limits<T>::infinity()
+                   :  std::numeric_limits<T>::infinity();
+        }
         int m = std::min(n, k_);
+        if (sorted_ && n <= m) {
+            int ret_i = std::min(k_ - 1, head_ - 1);
+            return vals_[ret_i];
+        }
+        if (m == 1) {
+            int best_idx = 0;
+            T best_val = vals_[0];
+            if (is_desc_) {
+                for (int i = 1; i < n; ++i) {
+                    if (vals_[i] > best_val) {
+                        best_val = vals_[i];
+                        best_idx = i;
+                    }
+                }
+            } else {
+                for (int i = 1; i < n; ++i) {
+                    if (vals_[i] < best_val) {
+                        best_val = vals_[i];
+                        best_idx = i;
+                    }
+                }
+            }
+            vals_[0] = best_val;
+            ids_[0] = ids_[best_idx];
+            head_ = 1;
+            sorted_ = true;
+            return vals_[0];
+        }
+        if (n == 1) {
+            head_ = 1;
+            sorted_ = true;
+            return vals_[0];
+        }
 
         // 1) build identity permutation
         for (int i = 0; i < n; ++i) {
@@ -222,46 +252,49 @@ public:
             return is_desc_ ? vals_[a] > vals_[b] : vals_[a] < vals_[b];
         };
 
-
-        // 2) select top‐m indices into ord_[0..m)
+        // 2) select top-m indices into ord_[0..m)
+        bool is_sorted = true;
         if (n > m) {
             if (m < 10) {
                 miniselect::heap_select(ord_, ord_ + m, ord_ + n, cmp);
+                is_sorted = false;
             } else if (m < n * 0.001) {
                 miniselect::floyd_rivest_select(ord_, ord_ + m, ord_ + n, cmp);
+                is_sorted = false;
             } else {
                 miniselect::pdqpartial_sort_branchless(ord_, ord_ + m, ord_ + n, cmp);
             }
-
         } else {
             miniselect::pdqsort_branchless(ord_, ord_ + n, cmp);
         }
 
-
-        // 5) copy the winners back to vals_/ids_ and clamp head_
-        std::vector<T> temp_v(m);
-        std::vector<I> temp_i(m);
-
-        for (int i = 0; i < m; ++i) {
-            int original_slot_idx = ord_[i]; // ord_[i] is the original index of the i-th best item
-            // (e.g. ord_[0] is index of best, ord_[1] of 2nd best)
-            temp_v[i] = vals_[original_slot_idx];
-            temp_i[i] = ids_[original_slot_idx];
+        // 3) copy the winners back to vals_/ids_ using stack scratch for typical k
+        constexpr int kStackScratch = 256;
+        if (m <= kStackScratch) {
+            T stack_v[kStackScratch];
+            I stack_i[kStackScratch];
+            for (int i = 0; i < m; ++i) {
+                int original_slot_idx = ord_[i];
+                stack_v[i] = vals_[original_slot_idx];
+                stack_i[i] = ids_[original_slot_idx];
+            }
+            std::memcpy(vals_, stack_v, sizeof(T) * static_cast<size_t>(m));
+            std::memcpy(ids_, stack_i, sizeof(I) * static_cast<size_t>(m));
+        } else {
+            std::vector<T> temp_v(m);
+            std::vector<I> temp_i(m);
+            for (int i = 0; i < m; ++i) {
+                int original_slot_idx = ord_[i];
+                temp_v[i] = vals_[original_slot_idx];
+                temp_i[i] = ids_[original_slot_idx];
+            }
+            std::memcpy(vals_, temp_v.data(), sizeof(T) * static_cast<size_t>(m));
+            std::memcpy(ids_, temp_i.data(), sizeof(I) * static_cast<size_t>(m));
         }
 
-        // Now copy from temporary buffers to the main buffers
-        for (int i = 0; i < m; ++i) {
-            vals_[i] = temp_v[i];
-            ids_[i]  = temp_i[i];
-        }
-
-        // 5) clamp head_ and return the k-th value (or extreme if too few)
+        // 4) clamp head_ and return the k-th value
         head_ = m;
-        if (head_ == 0) {
-            return is_desc_
-                   ? -std::numeric_limits<T>::infinity()
-                   :  std::numeric_limits<T>::infinity();
-        }
+        sorted_ = is_sorted;
         int ret_i = std::min(k_ - 1, head_ - 1);
         return vals_[ret_i];
     }
@@ -339,15 +372,14 @@ inline vector<shared_ptr<TopkBuffer>> create_buffers(int batch_size, int k, bool
  }
 
 inline void scan_list_no_ids_inner_product(const float *query_vec,
-                                                   const float *list_vecs,
-                                                   int list_size,
-                                                   int d,
-                                                   TopkBuffer &buffer,
-                                                   float pivot) {
+                                           const float *list_vecs,
+                                           int list_size,
+                                           int d,
+                                           TopkBuffer &buffer,
+                                           float pivot) {
     const float *vec = list_vecs;
-    float dist;
     for (int l = 0; l < list_size; l++) {
-        dist = faiss::fvec_inner_product(query_vec, vec, d);
+        float dist = faiss::fvec_inner_product(query_vec, vec, d);
         if (dist > pivot) {
             buffer.add(dist, l);
         }
@@ -356,28 +388,49 @@ inline void scan_list_no_ids_inner_product(const float *query_vec,
 }
 
 inline void scan_list_no_ids_l2(const float *query_vec,
-                                      const float *list_vecs,
-                                      int list_size,
-                                      int d,
-                                      TopkBuffer &buffer,
-                                      float pivot) {
+                                const float *list_vecs,
+                                int list_size,
+                                int d,
+                                TopkBuffer &buffer,
+                                float pivot) {
+    // Squared L2 distances are non-negative, so no candidate can satisfy sqrt(d2) < pivot
+    // when pivot <= 0 or pivot is NaN.
+    if (!(pivot > 0.0f)) {
+        return;
+    }
     const float *vec = list_vecs;
-    for (int l = 0; l < list_size; l++) {
-        float dist = sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
-        if (dist < pivot) {
-            buffer.add(dist, l);
+    if (std::isfinite(pivot)) {
+        // Every float32 value has a 24-bit significand, so double(pivot)^2 is exact
+        // and finite in IEEE-754 binary64; d2 >= pivot_sq implies sqrtf(d2) >= pivot.
+        const double pivot_sq = static_cast<double>(pivot) * static_cast<double>(pivot);
+        for (int l = 0; l < list_size; l++) {
+            float d2 = faiss::fvec_L2sqr(query_vec, vec, d);
+            if (__builtin_expect(static_cast<double>(d2) < pivot_sq, 0)) {
+                float dist = std::sqrt(d2);
+                if (dist < pivot) {
+                    buffer.add(dist, l);
+                }
+            }
+            vec += d;
         }
-        vec += d;
+    } else {
+        for (int l = 0; l < list_size; l++) {
+            float dist = std::sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
+            if (dist < pivot) {
+                buffer.add(dist, l);
+            }
+            vec += d;
+        }
     }
 }
 
 inline void scan_list_with_ids_inner_product(const float *query_vec,
-                                                     const float *list_vecs,
-                                                     const int64_t *list_ids,
-                                                     int list_size,
-                                                     int d,
-                                                     TopkBuffer &buffer,
-                                                     float pivot) {
+                                             const float *list_vecs,
+                                             const int64_t *list_ids,
+                                             int list_size,
+                                             int d,
+                                             TopkBuffer &buffer,
+                                             float pivot) {
     const float *vec = list_vecs;
     for (int l = 0; l < list_size; l++) {
         float dist = faiss::fvec_inner_product(query_vec, vec, d);
@@ -389,34 +442,51 @@ inline void scan_list_with_ids_inner_product(const float *query_vec,
 }
 
 inline void scan_list_with_ids_l2(const float *query_vec,
-                                        const float *list_vecs,
-                                        const int64_t *list_ids,
-                                        int list_size,
-                                        int d,
-                                        TopkBuffer &buffer,
-                                        float pivot) {
+                                  const float *list_vecs,
+                                  const int64_t *list_ids,
+                                  int list_size,
+                                  int d,
+                                  TopkBuffer &buffer,
+                                  float pivot) {
+    if (!(pivot > 0.0f)) {
+        return;
+    }
     const float *vec = list_vecs;
-    for (int l = 0; l < list_size; l++) {
-        float dist = sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
-        if (dist < pivot) {
-            buffer.add(dist, list_ids[l]);
+    if (std::isfinite(pivot)) {
+        const double pivot_sq = static_cast<double>(pivot) * static_cast<double>(pivot);
+        for (int l = 0; l < list_size; l++) {
+            float d2 = faiss::fvec_L2sqr(query_vec, vec, d);
+            if (__builtin_expect(static_cast<double>(d2) < pivot_sq, 0)) {
+                float dist = std::sqrt(d2);
+                if (dist < pivot) {
+                    buffer.add(dist, list_ids[l]);
+                }
+            }
+            vec += d;
         }
-        vec += d;
+    } else {
+        for (int l = 0; l < list_size; l++) {
+            float dist = std::sqrt(faiss::fvec_L2sqr(query_vec, vec, d));
+            if (dist < pivot) {
+                buffer.add(dist, list_ids[l]);
+            }
+            vec += d;
+        }
     }
 }
 
 // The main scan_list function that dispatches to one of the specialized functions.
 inline void scan_list(const float *query_vec,
-                            const float *list_vecs,
-                            const int64_t *list_ids,
-                            int list_size,
-                            int d,
-                            TopkBuffer &buffer,
-                            faiss::MetricType metric,
-                            float pivot = NULL) {
+                      const float *list_vecs,
+                      const int64_t *list_ids,
+                      int list_size,
+                      int d,
+                      TopkBuffer &buffer,
+                      faiss::MetricType metric,
+                      float pivot = 0.0f) {
     // Dispatch based on metric type and whether list_ids is provided.
 
-    if (pivot == NULL) {
+    if (pivot == 0.0f) {
         pivot = metric == faiss::METRIC_INNER_PRODUCT
                 ? -std::numeric_limits<float>::infinity()
                 : std::numeric_limits<float>::infinity();

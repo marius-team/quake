@@ -603,3 +603,119 @@ TEST_F(WorkerTest, IVFWorkerScan) {
     std::cout << "Elapsed time with faiss: " << elapsed_seconds.count() << "s" << std::endl;
 
 }
+
+// Verify serial_scan running-pivot pruning matches brute-force exact top-k across
+// k < 10 (heap_select), k >= 10 (pdqpartial_sort), L2 and IP, 1 and 2 threads,
+// exact zero-distance ties, and APS mode.
+TEST_F(QueryCoordinatorTest, SerialScanRunningPivotExactnessTest) {
+    const int64_t dim = 16;
+    const int64_t nlist = 6;
+    const int64_t nvecs = 240;
+    const int64_t nq = 12;
+
+    torch::manual_seed(1234);
+    Tensor base_vecs = torch::randn({nvecs, dim}, torch::kFloat32);
+    Tensor ids = torch::arange(0, nvecs, torch::kInt64);
+    Tensor base_queries = torch::randn({nq, dim}, torch::kFloat32);
+
+    for (const std::string &metric_name : {"l2", "ip"}) {
+        const bool is_ip = (metric_name == "ip");
+        Tensor vecs = base_vecs.clone();
+        Tensor queries = base_queries.clone();
+        if (!is_ip) {
+            // Force exact zero-distance duplicates for query 0 in L2 mode
+            vecs[0].zero_();
+            vecs[1].zero_();
+            vecs[2].zero_();
+            queries[0].zero_();
+        } else {
+            // Duplicate non-zero vectors for exact tie testing in IP mode (avoid 0/0 in norm)
+            vecs[1].copy_(vecs[0]);
+            vecs[2].copy_(vecs[0]);
+            queries[0].copy_(vecs[0]);
+        }
+
+        auto index = std::make_shared<QuakeIndex>();
+        auto bp = std::make_shared<IndexBuildParams>();
+        bp->nlist = nlist;
+        bp->metric = metric_name;
+        bp->niter = 4;
+        index->build(vecs, ids, bp);
+        for (int k : {1, 3, 10}) {
+            for (int nthreads : {1, 2}) {
+                auto sp = std::make_shared<SearchParams>();
+                sp->k = k;
+                sp->nprobe = static_cast<int>(nlist);  // scan every partition
+                sp->batched_scan = false;
+                sp->num_threads = nthreads;
+
+                auto res = index->search(queries, sp);
+                ASSERT_EQ(res->ids.size(0), nq);
+                ASSERT_EQ(res->ids.size(1), k);
+                ASSERT_GT(res->timing_info->total_time_ns, 0);
+
+                // Compare every query's top-k distances against brute-force scan
+                auto res_d = res->distances.accessor<float, 2>();
+                auto res_i = res->ids.accessor<int64_t, 2>();
+                const float *q_ptr = queries.data_ptr<float>();
+
+                // Reconstruct indexed vectors (IP index normalizes vectors during build)
+                Tensor indexed_vecs = index->get(ids);
+                const float *v_ptr = indexed_vecs.data_ptr<float>();
+
+                for (int64_t q = 0; q < nq; ++q) {
+                    std::vector<float> all_d(nvecs);
+                    for (int64_t i = 0; i < nvecs; ++i) {
+                        if (is_ip) {
+                            all_d[i] = faiss::fvec_inner_product(
+                                q_ptr + q * dim, v_ptr + i * dim, dim);
+                        } else {
+                            all_d[i] = std::sqrt(faiss::fvec_L2sqr(
+                                q_ptr + q * dim, v_ptr + i * dim, dim));
+                        }
+                    }
+                    if (is_ip) {
+                        std::sort(all_d.begin(), all_d.end(), std::greater<float>());
+                    } else {
+                        std::sort(all_d.begin(), all_d.end());
+                    }
+                    for (int j = 0; j < k; ++j) {
+                        EXPECT_NE(res_i[q][j], -1);
+                        EXPECT_NEAR(res_d[q][j], all_d[j], 1e-5f)
+                            << "metric=" << metric_name << " k=" << k
+                            << " threads=" << nthreads << " q=" << q << " rank=" << j;
+                        if (j > 0) {
+                            if (is_ip) {
+                                EXPECT_GE(res_d[q][j - 1], res_d[q][j]);
+                            } else {
+                                EXPECT_LE(res_d[q][j - 1], res_d[q][j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify APS mode still populates partition sizes and runs cleanly
+    auto aps_index = std::make_shared<QuakeIndex>();
+    auto bp = std::make_shared<IndexBuildParams>();
+    bp->nlist = nlist;
+    bp->metric = "l2";
+    bp->niter = 4;
+    aps_index->build(base_vecs, ids, bp);
+
+    auto sp_aps = std::make_shared<SearchParams>();
+    sp_aps->k = 3;
+    sp_aps->recall_target = 0.90f;
+    sp_aps->initial_search_fraction = 1.0f;
+    sp_aps->batched_scan = false;
+    auto aps_res = aps_index->search(base_queries, sp_aps);
+    ASSERT_EQ(aps_res->ids.size(0), nq);
+    ASSERT_EQ(aps_res->ids.size(1), 3);
+    for (int64_t q = 0; q < nq; ++q) {
+        for (int j = 0; j < 3; ++j) {
+            EXPECT_NE(aps_res->ids[q][j].item<int64_t>(), -1);
+        }
+    }
+}

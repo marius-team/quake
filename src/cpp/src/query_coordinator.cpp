@@ -1463,124 +1463,143 @@ shared_ptr<SearchResult> QueryCoordinator::serial_scan(Tensor x, Tensor partitio
 
     bool is_descending = (metric_ == faiss::METRIC_INNER_PRODUCT);
     bool use_aps = (search_params->recall_target > 0.0 && parent_);
+    const float init_pivot = is_descending
+                                 ? -std::numeric_limits<float>::infinity()
+                                 : std::numeric_limits<float>::infinity();
 
     // Ensure partition_ids is 2D.
     if (partition_ids.dim() == 1) {
         partition_ids = partition_ids.unsqueeze(0).expand({num_queries, partition_ids.size(0)});
     }
     auto partition_ids_accessor = partition_ids.accessor<int64_t, 2>();
-    float *x_ptr = x.data_ptr<float>();
+    auto ret_ids_accessor = ret_ids.accessor<int64_t, 2>();
+    auto ret_dists_accessor = ret_dists.accessor<float, 2>();
+    const float *x_ptr = x.data_ptr<float>();
+    const int num_parts = static_cast<int>(partition_ids.size(1));
+    const auto &partition_map = partition_manager_->partition_store_->partitions_;
 
-    // Allocate per-query result vectors.
-    vector<vector<float>> all_topk_dists(num_queries);
-    vector<vector<int64_t>> all_topk_ids(num_queries);
+    auto compute_safe_pivot = [&](const TopkBuffer &buf) -> float {
+        if (buf.head_ < k) {
+            return init_pivot;
+        }
+        // When k < 10, heap_select places the k-th worst element at index 0;
+        // scan the k retained entries so the pruning threshold is always exact.
+        if (k < 10) {
+            float worst = buf.vals_[0];
+            for (int i = 1; i < k; ++i) {
+                if (is_descending ? (buf.vals_[i] < worst) : (buf.vals_[i] > worst)) {
+                    worst = buf.vals_[i];
+                }
+            }
+            return worst;
+        }
+        return buf.vals_[k - 1];
+    };
 
-    // Use our custom parallel_for to process queries in parallel.
-    parallel_for<int64_t>(0, num_queries, [&](int64_t q) {
-        // Create a local TopK buffer for query q.
+    auto process_query = [&](int64_t q, TopkBuffer &topk_buf, vector<int64_t> &scanned_ids) {
+        topk_buf.reset();
+        scanned_ids.clear();
 
-        auto t1 = high_resolution_clock::now();
-
-        auto topk_buf = std::make_shared<TopkBuffer>(k, is_descending,
-                                                     /*cap=*/10 * k,
-                                                     /*node=*/0);
-        const float* query_vec = x_ptr + q * dimension;
-        int num_parts = partition_ids.size(1);
+        const float *query_vec = x_ptr + q * dimension;
 
         vector<float> boundary_distances;
         vector<float> partition_probs;
-        float query_radius = 1000000.0;
-        if (metric_ == faiss::METRIC_INNER_PRODUCT) {
-            query_radius = -1000000.0;
-        }
+        vector<int64_t> partition_sizes_vec;
+        float query_radius = is_descending ? -1000000.0f : 1000000.0f;
 
-        auto t2 = high_resolution_clock::now();
-
-        Tensor partition_sizes = partition_manager_->get_partition_sizes(partition_ids[q]);
-        vector<int64_t> partition_sizes_vec = vector<int64_t>(partition_sizes.data_ptr<int64_t>(),
-                                                              partition_sizes.data_ptr<int64_t>() + partition_sizes.size(0));
-        auto t3 = high_resolution_clock::now();
         if (use_aps) {
-            vector<int64_t> partition_ids_to_scan_vec = std::vector<int64_t>(partition_ids[q].data_ptr<int64_t>(),
-                                                                partition_ids[q].data_ptr<int64_t>() + partition_ids[q].size(0));
+            Tensor partition_sizes = partition_manager_->get_partition_sizes(partition_ids[q]);
+            partition_sizes_vec.assign(partition_sizes.data_ptr<int64_t>(),
+                                       partition_sizes.data_ptr<int64_t>() + partition_sizes.size(0));
 
-            vector<float *> cluster_centroids = parent_->partition_manager_->get_vectors(partition_ids_to_scan_vec);
-            t3 = high_resolution_clock::now();
+            vector<int64_t> partition_ids_to_scan_vec(
+                partition_ids[q].data_ptr<int64_t>(),
+                partition_ids[q].data_ptr<int64_t>() + partition_ids[q].size(0));
 
-            // trim nullptrs
-            cluster_centroids.erase(std::remove(cluster_centroids.begin(), cluster_centroids.end(), nullptr),
-                                     cluster_centroids.end());
+            vector<float *> cluster_centroids =
+                parent_->partition_manager_->get_vectors(partition_ids_to_scan_vec);
+            cluster_centroids.erase(
+                std::remove(cluster_centroids.begin(), cluster_centroids.end(), nullptr),
+                cluster_centroids.end());
 
-
-            boundary_distances = compute_boundary_distances(x[q],
-                                                            cluster_centroids,
-                                                            metric_ == faiss::METRIC_L2);
+            boundary_distances = compute_boundary_distances(
+                x[q], cluster_centroids, metric_ == faiss::METRIC_L2);
         }
-        auto t4 = high_resolution_clock::now();
 
-        int64_t scan_time = 0;
-        int64_t aps_time = 0;
-
-        vector<int64_t> scanned_ids;
+        float scan_pivot = init_pivot;
+        float curr_radius = init_pivot;
+        bool flushed_exact = true;
 
         for (int p = 0; p < num_parts; p++) {
-
-            auto curr_time = high_resolution_clock::now();
             int64_t pi = partition_ids_accessor[q][p];
-
             if (pi == -1) {
                 continue; // Skip invalid partitions
             }
 
-            start_time = high_resolution_clock::now();
-            float *list_vectors = (float *) partition_manager_->partition_store_->get_codes(pi);
-            int64_t *list_ids = (int64_t *) partition_manager_->partition_store_->get_ids(pi);
-            int64_t list_size = partition_manager_->partition_store_->list_size(pi);
+            auto part_it = partition_map.find(static_cast<size_t>(pi));
+            if (part_it == partition_map.end()) {
+                throw std::runtime_error("List " + std::to_string(pi) +
+                                         " does not exist in serial_scan");
+            }
+            const IndexPartition *part = part_it->second.get();
+            const float *list_vectors = reinterpret_cast<const float *>(part->codes_);
+            const int64_t *list_ids = part->ids_;
+            const int list_size = static_cast<int>(part->num_vectors_);
 
+            const int prev_head = topk_buf.head_;
+            // Pass running top-k threshold once k candidates exist (avoid passing 0.0f
+            // because scan_list interprets 0.0f/NULL as "no pivot").
+            const float pass_pivot = (scan_pivot == 0.0f) ? init_pivot : scan_pivot;
             scan_list(query_vec,
                       list_vectors,
                       list_ids,
-                      partition_manager_->partition_store_->list_size(pi),
+                      list_size,
                       dimension,
-                      *topk_buf,
+                      topk_buf,
                       metric_,
-                      NULL);
+                      pass_pivot);
             scanned_ids.push_back(pi);
 
-            float curr_radius = topk_buf->get_kth_distance();
-            float percent_change = abs(curr_radius - query_radius) / curr_radius;
+            const bool modified = (topk_buf.head_ != prev_head) || (topk_buf.head_ > k);
+            if (modified) {
+                flushed_exact = false;
+            }
 
-            auto end_time = high_resolution_clock::now();
+            const bool need_radius = use_aps || (p + 1 < num_parts);
+            if (need_radius && modified) {
+                topk_buf.flush();
+                curr_radius = compute_safe_pivot(topk_buf);
+                scan_pivot = curr_radius;
+                flushed_exact = (k >= 10 || topk_buf.head_ <= 1);
+            }
 
-            scan_time += duration_cast<nanoseconds>(end_time - start_time).count();
-
-            start_time = high_resolution_clock::now();
             bool first_list = (p == 0);
-            if (use_aps && curr_radius != 0) {
+            if (use_aps && curr_radius != 0.0f) {
+                float percent_change = std::abs(curr_radius - query_radius) / curr_radius;
                 if (first_list || percent_change > search_params->recompute_threshold) {
                     query_radius = curr_radius;
 
                     if (search_params->use_auncel) {
-                        partition_probs = compute_recall_profile_auncel(boundary_distances,
+                        partition_probs = compute_recall_profile_auncel(
+                            boundary_distances,
                             query_radius,
                             search_params->k,
                             search_params->auncel_a,
                             search_params->auncel_b);
                     } else {
-                        partition_probs = compute_recall_profile(boundary_distances,
-                                                                 query_radius,
-                                                                 dimension,
-                                                                 partition_sizes_vec,
-                                                                 search_params->use_precomputed,
-                                                                 metric_ == faiss::METRIC_L2);
+                        partition_probs = compute_recall_profile(
+                            boundary_distances,
+                            query_radius,
+                            dimension,
+                            partition_sizes_vec,
+                            search_params->use_precomputed,
+                            metric_ == faiss::METRIC_L2);
                     }
                 }
-                float recall_estimate = 0.0;
+                float recall_estimate = 0.0f;
                 for (int i = 0; i < p + 1; i++) {
                     recall_estimate += partition_probs[i];
                 }
-                end_time = high_resolution_clock::now();
-                aps_time += duration_cast<nanoseconds>(end_time - start_time).count();
                 if (recall_estimate >= search_params->recall_target) {
                     break;
                 }
@@ -1590,38 +1609,47 @@ shared_ptr<SearchResult> QueryCoordinator::serial_scan(Tensor x, Tensor partitio
         timing_info->partitions_scanned = scanned_ids.size();
 
         if (search_params->track_hits && maintenance_policy_) {
-            if (debug_) std::cout << "[QueryCoordinator::serial_scan] record_query_hits being called with " << scanned_ids.size() << " ids" << std::endl;
-            maintenance_policy_->record_query_hits(std::vector<int64_t>(scanned_ids.begin(), scanned_ids.end()));
+            if (debug_) {
+                std::cout << "[QueryCoordinator::serial_scan] record_query_hits being called with "
+                          << scanned_ids.size() << " ids" << std::endl;
+            }
+            maintenance_policy_->record_query_hits(scanned_ids);
         }
 
-        // Retrieve the top-k results for query q.
-        all_topk_dists[q] = topk_buf->get_topk();
-        all_topk_ids[q] = topk_buf->get_topk_indices();
-        auto t5 = high_resolution_clock::now();
+        // Ensure final top-k elements are selected and sorted before writing outputs.
+        if (topk_buf.head_ > k) {
+            topk_buf.flush();
+            flushed_exact = (k >= 10 || topk_buf.head_ <= 1);
+        }
+        if (!flushed_exact && topk_buf.head_ > 1) {
+            topk_buf.flush();
+        }
 
-        // std::cout << "Query " << q << " times: " << duration_cast<microseconds>(t2 - t1).count() << " "
-        //           << duration_cast<microseconds>(t3 - t2).count() << " "
-        //           << duration_cast<microseconds>(t4 - t3).count() << " "
-        //           << duration_cast<microseconds>(t5 - t4).count() << std::endl;
-        // std::cout << "Scan time: " << scan_time / 1000.0 << " APS time: " << aps_time / 1000.0 << std::endl;
-    }, search_params->num_threads);
-
-
-    // Aggregate per-query results into output tensors.
-    auto ret_ids_accessor = ret_ids.accessor<int64_t, 2>();
-    auto ret_dists_accessor = ret_dists.accessor<float, 2>();
-    for (int64_t q = 0; q < num_queries; q++) {
-        int n_results = std::min((int)all_topk_dists[q].size(), k);
+        const int n_results = std::min(topk_buf.head_, k);
         for (int i = 0; i < n_results; i++) {
-            ret_dists_accessor[q][i] = all_topk_dists[q][i];
-            ret_ids_accessor[q][i] = all_topk_ids[q][i];
+            ret_dists_accessor[q][i] = topk_buf.vals_[i];
+            ret_ids_accessor[q][i] = topk_buf.ids_[i];
         }
         for (int i = n_results; i < k; i++) {
             ret_ids_accessor[q][i] = -1;
-            ret_dists_accessor[q][i] = (metric_ == faiss::METRIC_INNER_PRODUCT)
-                                         ? -std::numeric_limits<float>::infinity()
-                                         : std::numeric_limits<float>::infinity();
+            ret_dists_accessor[q][i] = init_pivot;
         }
+    };
+
+    if (search_params->num_threads <= 1) {
+        TopkBuffer topk_buf(k, is_descending, /*cap=*/10 * k, /*node=*/0);
+        vector<int64_t> scanned_ids;
+        scanned_ids.reserve(num_parts);
+        for (int64_t q = 0; q < num_queries; ++q) {
+            process_query(q, topk_buf, scanned_ids);
+        }
+    } else {
+        parallel_for<int64_t>(0, num_queries, [&](int64_t q) {
+            TopkBuffer topk_buf(k, is_descending, /*cap=*/10 * k, /*node=*/0);
+            vector<int64_t> scanned_ids;
+            scanned_ids.reserve(num_parts);
+            process_query(q, topk_buf, scanned_ids);
+        }, search_params->num_threads);
     }
 
     auto end_time = high_resolution_clock::now();
